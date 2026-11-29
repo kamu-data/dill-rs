@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.18.0] - 2026-11-29
 ### Added
 - Support for generic components: `#[component]` can now be used on generic structs (`struct Foo<T>`) and generic `impl` blocks (`impl<T> Foo<T>`), including type params (incl. `?Sized`), const params, bounds and `where` clauses. Each instantiation (e.g. `Foo<u8>`, `Foo<String>`) is registered as a separate component with its own builder and scope.
 - Support for generic interfaces in `#[interface]`, e.g. `#[interface(dyn Repo<T>)]` on a generic component, or associated types like `#[interface(dyn Handler<Event = E>)]`.
@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `#[component]` no longer panics on non-path field types (arrays, tuples) - they are injected by value.
 - `#[component]` reports a proper compile error for lifetime parameters.
 
-## [0.17.2] - 2026-10-0927
+## [0.17.2] - 2026-10-09
 ### Fixed
 - Clippy warnings in macros
 
