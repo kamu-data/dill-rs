@@ -86,9 +86,18 @@ pub fn meta(_args: TokenStream, item: TokenStream) -> TokenStream {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 fn component_from_struct(params: ComponentParams, mut ast: syn::ItemStruct) -> TokenStream {
+    if let Err(err) = check_generics(&ast.generics) {
+        return err.to_compile_error().into();
+    }
+
     let impl_name = &ast.ident;
-    let impl_type = syn::parse2(quote! { #impl_name }).unwrap();
-    let impl_generics = syn::parse2(quote! {}).unwrap();
+    let impl_generics = ast.generics.clone();
+    let (_, ty_generics, _) = impl_generics.split_for_impl();
+    let impl_type: syn::Type = syn::parse2(quote! { #impl_name #ty_generics }).unwrap();
+
+    // Struct literal path, e.g. `Foo::<T>`
+    let turbofish = ty_generics.as_turbofish();
+    let impl_ctor_path = quote! { #impl_name #turbofish };
 
     let args: Vec<_> = ast
         .fields
@@ -111,9 +120,11 @@ fn component_from_struct(params: ComponentParams, mut ast: syn::ItemStruct) -> T
     let mut stream: TokenStream = quote! { #ast }.into();
 
     if !params.no_new {
-        stream.extend(implement_new(&impl_type, &args));
+        stream.extend(implement_new(&impl_type, &impl_generics, &args));
     }
 
+    // Note: we always construct the struct via a literal (even when `new()` is
+    // generated) as it is equivalent and lets us skip `PhantomData` fields
     let builder: TokenStream = implement_builder(
         &ast.vis,
         &impl_type,
@@ -122,7 +133,7 @@ fn component_from_struct(params: ComponentParams, mut ast: syn::ItemStruct) -> T
         interfaces,
         meta,
         args,
-        !params.no_new,
+        Some(impl_ctor_path),
     );
 
     stream.extend(builder);
@@ -132,8 +143,12 @@ fn component_from_struct(params: ComponentParams, mut ast: syn::ItemStruct) -> T
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 fn component_from_impl(params: ComponentParams, mut ast: syn::ItemImpl) -> TokenStream {
-    let impl_generics = &ast.generics;
-    let impl_type = &ast.self_ty;
+    if let Err(err) = check_generics(&ast.generics) {
+        return err.to_compile_error().into();
+    }
+
+    let impl_generics = ast.generics.clone();
+    let impl_type = ast.self_ty.as_ref().clone();
     let new = get_new(&mut ast.items).expect(
         "When using #[component] macro on the impl block it's expected to contain a new() \
          function. Otherwise use #[derive(Builder)] on the struct.",
@@ -168,13 +183,13 @@ fn component_from_impl(params: ComponentParams, mut ast: syn::ItemImpl) -> Token
     let mut stream: TokenStream = quote! { #ast }.into();
     let builder: TokenStream = implement_builder(
         &params.vis,
-        impl_type,
-        impl_generics,
+        &impl_type,
+        &impl_generics,
         scope_type,
         interfaces,
         meta,
         args,
-        true,
+        None,
     );
 
     stream.extend(builder);
@@ -183,19 +198,35 @@ fn component_from_impl(params: ComponentParams, mut ast: syn::ItemImpl) -> Token
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-#[allow(clippy::too_many_arguments)]
-fn implement_new(impl_type: &syn::Type, args: &[(syn::Ident, syn::Type, bool)]) -> TokenStream {
-    let arg_decl = args.iter().map(|(name, ty, _)| quote! {#name: #ty});
-    let arg_name = args.iter().map(|(name, _, _)| name);
+fn implement_new(
+    impl_type: &syn::Type,
+    impl_generics: &syn::Generics,
+    args: &[(syn::Ident, syn::Type, bool)],
+) -> TokenStream {
+    // Note: `new()` only carries the bounds that user declared on the struct, so
+    // it's usable even when the type is not injectable
+    let (impl_g, _, where_clause) = impl_generics.split_for_impl();
+
+    let mut arg_decl = Vec::new();
+    let mut field_init = Vec::new();
+
+    for (name, ty, is_explicit) in args {
+        if !is_explicit && types::is_phantom_data(ty) {
+            field_init.push(quote! { #name: ::std::marker::PhantomData });
+        } else {
+            arg_decl.push(quote! { #name: #ty });
+            field_init.push(quote! { #name });
+        }
+    }
 
     quote! {
-        impl #impl_type {
+        impl #impl_g #impl_type #where_clause {
             #[allow(clippy::too_many_arguments)]
             pub fn new(
                 #(#arg_decl),*
             ) -> Self {
                 Self {
-                    #(#arg_name),*
+                    #(#field_init),*
                 }
             }
         }
@@ -209,14 +240,47 @@ fn implement_new(impl_type: &syn::Type, args: &[(syn::Ident, syn::Type, bool)]) 
 fn implement_builder(
     impl_vis: &syn::Visibility,
     impl_type: &syn::Type,
-    _impl_generics: &syn::Generics,
+    impl_generics: &syn::Generics,
     scope_type: syn::Path,
     interfaces: Vec<syn::Type>,
     meta: Vec<syn::ExprStruct>,
     args: Vec<(syn::Ident, syn::Type, bool)>,
-    has_new: bool,
+    // When specified the instance will be constructed via struct literal using
+    // this path, otherwise via `Impl::new()`
+    impl_ctor_path: Option<proc_macro2::TokenStream>,
 ) -> TokenStream {
-    let builder_name = format_ident!("{}Builder", quote! { #impl_type }.to_string());
+    let builder_name = match get_builder_name(impl_type) {
+        Ok(name) => name,
+        Err(err) => return err.to_compile_error().into(),
+    };
+
+    // Builder struct carries the same generic params and bounds as the component
+    let (struct_generics, ty_generics, struct_where) = impl_generics.split_for_impl();
+    let builder_type = quote! { #builder_name #ty_generics };
+
+    // All builder-related impls additionally carry the bounds that generated code
+    // requires (e.g. `T: Clone` for by-value injection, `Impl: Iface` for
+    // interface bindings), so users don't have to repeat them on the struct
+    let impl_generics_ext = with_predicates(
+        impl_generics,
+        implied_predicates(impl_type, impl_generics, &interfaces, &args),
+    );
+    let (impl_g, _, impl_where) = impl_generics_ext.split_for_impl();
+
+    // Unused type params are not allowed, so we add a phantom field to the builder.
+    // Using `fn() -> *const T` keeps the builder `Send + Sync` regardless of `T`.
+    let type_params: Vec<_> = impl_generics.type_params().map(|tp| &tp.ident).collect();
+    let (phantom_field, phantom_field_ctor) = if type_params.is_empty() {
+        (
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+        )
+    } else {
+        (
+            quote! { dill_builder_phantom: ::std::marker::PhantomData<fn() -> (#(*const #type_params,)*)>, },
+            quote! { dill_builder_phantom: ::std::marker::PhantomData, },
+        )
+    };
 
     let arg_name: Vec<_> = args.iter().map(|(name, _, _)| name).collect();
 
@@ -246,7 +310,7 @@ fn implement_builder(
             prepare_dependency,
             provide_dependency,
             dependency_info,
-        ) = implement_arg(name, typ, &builder_name, &scope_type, *is_explicit);
+        ) = implement_arg(name, typ, &builder_type, &scope_type, *is_explicit);
 
         arg_override_fn_field.push(override_fn_field);
         arg_override_fn_field_ctor.push(override_fn_field_ctor);
@@ -274,37 +338,49 @@ fn implement_builder(
         .map(|(ident, _, _)| quote! { #ident })
         .collect();
 
-    let ctor = if !has_new {
+    let ctor = if let Some(impl_ctor_path) = impl_ctor_path {
+        // Use field init shorthand where possible to avoid tripping
+        // `clippy::redundant_field_names` on user spans
+        let field_init = arg_name
+            .iter()
+            .zip(&arg_provide_dependency)
+            .map(|(name, provide)| {
+                if provide.to_string() == name.to_string() {
+                    quote! { #name }
+                } else {
+                    quote! { #name: #provide }
+                }
+            });
         quote! {
-            #impl_type {
-                #( #arg_name: #arg_provide_dependency, )*
+            #impl_ctor_path {
+                #( #field_init, )*
             }
         }
     } else {
         quote! {
-            #impl_type::new(#( #arg_provide_dependency, )*)
+            <#impl_type>::new(#( #arg_provide_dependency, )*)
         }
     };
 
     let component_or_explicit_factory = if explicit_arg_decl.is_empty() {
         quote! {
-            impl ::dill::Component for #impl_type {
+            impl #impl_g ::dill::Component for #impl_type #impl_where {
                 type Impl = #impl_type;
-                type Builder = #builder_name;
+                type Builder = #builder_type;
 
                 fn builder() -> Self::Builder {
-                    #builder_name::new()
+                    <#builder_type>::new()
                 }
             }
         }
     } else {
         quote! {
-            impl #impl_type {
+            impl #impl_g #impl_type #impl_where {
                 #[allow(clippy::too_many_arguments)]
                 pub fn builder(
                     #(#explicit_arg_decl),*
-                ) -> #builder_name {
-                    #builder_name::new(
+                ) -> #builder_type {
+                    <#builder_type>::new(
                         #(#explicit_arg_provide),*
                     )
                 }
@@ -312,13 +388,34 @@ fn implement_builder(
         }
     };
 
+    let cast_to_impls: Vec<_> = interfaces
+        .iter()
+        .map(|iface| {
+            // Only require bounds needed for the coercion so that `CastTo` remains usable
+            // with manual `bind()` even if the type can't be built by the macro builder
+            let generics = with_predicates(
+                impl_generics,
+                implied_interface_predicates(impl_type, impl_generics, iface),
+            );
+            let (impl_g, _, impl_where) = generics.split_for_impl();
+            quote! {
+                impl #impl_g ::dill::CastTo<#iface> for #impl_type #impl_where {
+                    fn cast(self: ::std::sync::Arc<Self>) -> ::std::sync::Arc<#iface> {
+                        self
+                    }
+                }
+            }
+        })
+        .collect();
+
     let builder = quote! {
-        #impl_vis struct #builder_name {
+        #impl_vis struct #builder_name #struct_generics #struct_where {
             dill_builder_scope: #scope_type,
+            #phantom_field
             #(#arg_override_fn_field),*
         }
 
-        impl #builder_name {
+        impl #impl_g #builder_type #impl_where {
             #( #meta_vars )*
 
             pub fn new(
@@ -326,6 +423,7 @@ fn implement_builder(
             ) -> Self {
                 Self {
                     dill_builder_scope: #scope_type::new(),
+                    #phantom_field_ctor
                     #(#arg_override_fn_field_ctor),*
                 }
             }
@@ -342,7 +440,7 @@ fn implement_builder(
             }
         }
 
-        impl ::dill::Builder for #builder_name {
+        impl #impl_g ::dill::Builder for #builder_type #impl_where {
             fn instance_type(&self) -> ::dill::TypeInfo {
                 ::dill::TypeInfo::of::<#impl_type>()
             }
@@ -372,7 +470,7 @@ fn implement_builder(
             }
         }
 
-        impl ::dill::TypedBuilder<#impl_type> for #builder_name {
+        impl #impl_g ::dill::TypedBuilder<#impl_type> for #builder_type #impl_where {
             fn get_with_context(&self, cat: &::dill::Catalog, ctx: &::dill::InjectionContext) -> Result<std::sync::Arc<#impl_type>, ::dill::InjectionError> {
                 use ::dill::Scope;
 
@@ -391,56 +489,13 @@ fn implement_builder(
             }
         }
 
-        #(
-            impl ::dill::CastTo<#interfaces> for #impl_type {
-                fn cast(self: ::std::sync::Arc<Self>) -> ::std::sync::Arc<#interfaces> {
-                    self
-                }
-            }
-        )*
+        #( #cast_to_impls )*
 
         #(
             // Allows casting TypedBuilder<T> into TypedBuilder<dyn I> for all declared interfaces
-            impl ::dill::TypedBuilderCast<#interfaces> for #builder_name
-            {
+            impl #impl_g ::dill::TypedBuilderCast<#interfaces> for #builder_type #impl_where {
                 fn cast(self) -> impl ::dill::TypedBuilder<#interfaces> {
-                    struct _B(#builder_name);
-
-                    impl ::dill::Builder for _B {
-                        fn instance_type(&self) -> ::dill::TypeInfo {
-                            self.0.instance_type()
-                        }
-                        fn scope_type(&self) -> ::dill::TypeInfo {
-                            self.0.scope_type()
-                        }
-                        fn interfaces(&self, clb: &mut dyn FnMut(&::dill::TypeInfo) -> bool) {
-                            self.0.interfaces(clb)
-                        }
-                        fn dependencies(&self, clb: &mut dyn FnMut(&::dill::DependencyInfo) -> bool) {
-                            self.0.dependencies(clb)
-                        }
-                        fn metadata<'a>(&'a self, clb: &mut dyn FnMut(&'a dyn std::any::Any) -> bool) {
-                            self.0.metadata(clb)
-                        }
-                        fn get_any(&self, cat: &::dill::Catalog, ctx: &::dill::InjectionContext) -> Result<std::sync::Arc<dyn std::any::Any + Send + Sync>, ::dill::InjectionError> {
-                            self.0.get_any(cat, ctx)
-                        }
-                    }
-
-                    impl ::dill::TypedBuilder<#interfaces> for _B {
-                        fn get_with_context(&self, cat: &::dill::Catalog, ctx: &::dill::InjectionContext) -> Result<::std::sync::Arc<#interfaces>, ::dill::InjectionError> {
-                            match self.0.get_with_context(cat, ctx) {
-                                Ok(v) => Ok(v),
-                                Err(e) => Err(e),
-                            }
-                        }
-
-                        fn bind_interfaces(&self, cat: &mut ::dill::CatalogBuilder) {
-                            self.0.bind_interfaces(cat);
-                        }
-                    }
-
-                    _B(self)
+                    ::dill::TypedBuilderCasted::<Self, #impl_type, #interfaces>::new(self)
                 }
             }
         )*
@@ -459,7 +514,7 @@ fn implement_builder(
 fn implement_arg(
     name: &syn::Ident,
     typ: &syn::Type,
-    builder: &syn::Ident,
+    builder: &proc_macro2::TokenStream,
     scope_type: &syn::Path,
     is_explicit: bool,
 ) -> (
@@ -477,6 +532,18 @@ fn implement_arg(
     } else {
         types::deduce_injection_type(typ)
     };
+
+    // Not a dependency - simply provide the marker value to the constructor
+    if let InjectionType::PhantomData = injection_type {
+        return (
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+            proc_macro2::TokenStream::new(),
+            quote! { ::std::marker::PhantomData },
+            proc_macro2::TokenStream::new(),
+        );
+    }
 
     // Used to declare the field that stores the override factory function or
     // an explicit argument
@@ -603,15 +670,13 @@ fn get_do_get_dependency(
 ) -> proc_macro2::TokenStream {
     match injection_type {
         InjectionType::Catalog => {
-            if scope_type.segments.last().unwrap().ident != "Transient" {
-                panic!(
-                    "`Catalog` can only be injected by value into components in a `Transient` \
-                     scope as they guarantee a short lifetime. Injecting catalog into other \
-                     scopes may result in cyclic references and resource leaks."
-                );
-            } else {
-                quote! { cat.clone() }
-            }
+            assert!(
+                scope_type.segments.last().unwrap().ident == "Transient",
+                "`Catalog` can only be injected by value into components in a `Transient` scope \
+                 as they guarantee a short lifetime. Injecting catalog into other scopes may \
+                 result in cyclic references and resource leaks."
+            );
+            quote! { cat.clone() }
         }
         InjectionType::CatalogRef => quote! { cat },
         InjectionType::CatalogWeakRef => quote! { cat.weak_ref() },
@@ -644,6 +709,7 @@ fn get_do_get_dependency(
         InjectionType::Value { typ } => {
             quote! { cat.get_with_context::<::dill::OneOf::<#typ>>(ctx).map(|v| v.as_ref().clone())? }
         }
+        InjectionType::PhantomData => quote! { ::std::marker::PhantomData },
     }
 }
 
@@ -692,6 +758,153 @@ fn get_do_get_dependency_info(injection_type: &InjectionType) -> proc_macro2::To
                 ::dill::DependencyInfo::of::<#typ, ::dill::specs::OneOf::<#typ>>()
             }
         }
+        InjectionType::PhantomData => {
+            unreachable!("PhantomData is not a dependency")
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Generics
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+fn check_generics(generics: &syn::Generics) -> syn::Result<()> {
+    for param in &generics.params {
+        if let syn::GenericParam::Lifetime(lt) = param {
+            return Err(syn::Error::new_spanned(
+                lt,
+                "#[component] does not support lifetime parameters as components must be 'static",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Derives the builder name from the last segment of the type path, e.g.
+/// `Foo<T>` -> `FooBuilder`
+fn get_builder_name(impl_type: &syn::Type) -> syn::Result<syn::Ident> {
+    if let syn::Type::Path(type_path) = impl_type
+        && type_path.qself.is_none()
+        && let Some(segment) = type_path.path.segments.last()
+    {
+        return Ok(format_ident!("{}Builder", segment.ident));
+    }
+    Err(syn::Error::new_spanned(
+        impl_type,
+        "#[component] can only be used on named types",
+    ))
+}
+
+fn with_predicates(
+    generics: &syn::Generics,
+    predicates: Vec<syn::WherePredicate>,
+) -> syn::Generics {
+    let mut generics = generics.clone();
+    if !predicates.is_empty() {
+        generics.make_where_clause().predicates.extend(predicates);
+    }
+    generics
+}
+
+/// Bounds that all generic components need: instances are identified by
+/// [`std::any::TypeId`] and thus must be `'static`
+fn implied_base_predicates(generics: &syn::Generics) -> Vec<syn::WherePredicate> {
+    generics
+        .type_params()
+        .map(|tp| {
+            let ident = &tp.ident;
+            syn::parse_quote! { #ident: 'static }
+        })
+        .collect()
+}
+
+/// Bounds required to coerce `Arc<Impl>` into `Arc<Iface>`. When `Iface` is
+/// a trait object we require `Impl` to implement all of its traits.
+fn implied_interface_predicates(
+    impl_type: &syn::Type,
+    generics: &syn::Generics,
+    iface: &syn::Type,
+) -> Vec<syn::WherePredicate> {
+    // Non-generic types don't need any extra bounds
+    if generics.params.is_empty() {
+        return Vec::new();
+    }
+
+    let mut predicates = implied_base_predicates(generics);
+    predicates.push(syn::parse_quote! { #iface: 'static });
+
+    let mut iface = iface;
+    loop {
+        match iface {
+            syn::Type::Paren(t) => iface = &t.elem,
+            syn::Type::Group(t) => iface = &t.elem,
+            _ => break,
+        }
+    }
+
+    if let syn::Type::TraitObject(obj) = iface {
+        for bound in &obj.bounds {
+            match bound {
+                syn::TypeParamBound::Trait(tb) => {
+                    predicates.push(syn::parse_quote! { #impl_type: #tb });
+                }
+                syn::TypeParamBound::Lifetime(lt) => {
+                    predicates.push(syn::parse_quote! { #impl_type: #lt });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    predicates
+}
+
+/// Bounds that the generated builder code requires from a generic component
+fn implied_predicates(
+    impl_type: &syn::Type,
+    generics: &syn::Generics,
+    interfaces: &[syn::Type],
+    args: &[(syn::Ident, syn::Type, bool)],
+) -> Vec<syn::WherePredicate> {
+    // Non-generic types don't need any extra bounds
+    if generics.params.is_empty() {
+        return Vec::new();
+    }
+
+    let mut predicates = implied_base_predicates(generics);
+    predicates.push(syn::parse_quote! { #impl_type: Send + Sync + 'static });
+
+    for (_, typ, is_explicit) in args {
+        let injection_type = if *is_explicit {
+            InjectionType::Value { typ: typ.clone() }
+        } else {
+            types::deduce_injection_type(typ)
+        };
+        predicates.extend(implied_injection_predicates(&injection_type));
+    }
+
+    for iface in interfaces {
+        predicates.extend(implied_interface_predicates(impl_type, generics, iface));
+    }
+
+    predicates
+}
+
+fn implied_injection_predicates(injection_type: &InjectionType) -> Vec<syn::WherePredicate> {
+    match injection_type {
+        InjectionType::Catalog
+        | InjectionType::CatalogRef
+        | InjectionType::CatalogWeakRef
+        | InjectionType::PhantomData => Vec::new(),
+        InjectionType::Arc { inner } | InjectionType::Reference { inner } => {
+            vec![syn::parse_quote! { #inner: Send + Sync + 'static }]
+        }
+        InjectionType::Value { typ } => {
+            vec![syn::parse_quote! { #typ: Clone + Send + Sync + 'static }]
+        }
+        InjectionType::Option { element }
+        | InjectionType::Vec { item: element }
+        | InjectionType::Lazy { element } => implied_injection_predicates(element),
     }
 }
 

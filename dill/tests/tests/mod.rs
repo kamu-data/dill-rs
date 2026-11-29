@@ -1,5 +1,6 @@
 mod test_builder;
 mod test_catalog;
+mod test_generics;
 mod test_graphviz;
 mod test_macros;
 mod test_metadata;

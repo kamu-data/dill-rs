@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+- Support for generic components: `#[component]` can now be used on generic structs (`struct Foo<T>`) and generic `impl` blocks (`impl<T> Foo<T>`), including type params (incl. `?Sized`), const params, bounds and `where` clauses. Each instantiation (e.g. `Foo<u8>`, `Foo<String>`) is registered as a separate component with its own builder and scope.
+- Support for generic interfaces in `#[interface]`, e.g. `#[interface(dyn Repo<T>)]` on a generic component, or associated types like `#[interface(dyn Handler<Event = E>)]`.
+- Bounds required by the generated builder (e.g. `T: Clone` for by-value injection, `Impl: Trait` for interface bindings) are inferred automatically, so they don't need to be repeated on the struct.
+- `PhantomData` fields are no longer treated as dependencies and are omitted from the generated `new()`.
+- New `TypedBuilderCasted` wrapper type returned by `TypedBuilderCast::cast()`.
+### Changed
+- `utils::graphviz` and `utils::plantuml` now keep generic arguments in type names (e.g. `Repo<String>`) so different instantiations render as separate nodes.
+### Fixed
+- `#[component]` no longer panics on non-path field types (arrays, tuples) - they are injected by value.
+- `#[component]` reports a proper compile error for lifetime parameters.
+
 ## [0.17.2] - 2026-10-0927
 ### Fixed
 - Clippy warnings in macros

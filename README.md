@@ -89,6 +89,7 @@ While documentation is still lacking, this crate is production-ready and is [in 
   - Supports custom argument bindings in `Builder`
   - Supports default interface bindings via `#[interface]` attribute
   - Supports metadata association via `#[meta(...)]` attribute
+  - Supports generic components (type and const params) and generic interfaces (e.g. `#[interface(dyn Repo<T>)]`)
 - Prebuilt / add by value support
 - By value injection of `Clone` types
 - `Catalog` can be self-injected
@@ -120,7 +121,6 @@ While documentation is still lacking, this crate is production-ready and is [in 
 - Make `Scope`s external to `Builder`s so they could be overridden
 - Consider using traits to map `Arc`, `Option`, `Vec` to dependency specs instead of relying on macro magic
 - Add `trybuild` tests (see https://youtu.be/geovSK3wMB8?t=956)
-- Support generic types
 - Replace `add_*` with generic `add<B: Into<Builder>>`
 - value by reference in `new()`
 - + Send + Sync plague  https://www.reddit.com/r/rust/comments/6dz0xh/abstracting_over_reference_counted_types_rc_and/

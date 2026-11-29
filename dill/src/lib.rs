@@ -161,6 +161,55 @@
 //! let inst = cat.get::<OneOf<ConnectionPool>>().unwrap();
 //! assert_eq!(inst.url(), "http://foo:8080");
 //! ```
+//!
+//! ## Generics
+//!
+//! Components can be generic and can implement generic interfaces. Each
+//! instantiation of a generic type is registered as a separate component.
+//!
+//! Bounds required by the generated builder (e.g. `T: Clone` for by-value
+//! injection, or `Impl: Trait` for `#[interface(dyn Trait)]`) are inferred
+//! automatically, so you don't need to repeat them on the struct.
+//! `PhantomData` fields are not treated as dependencies.
+//!
+//! ```
+//! use dill::*;
+//! use std::sync::Arc;
+//!
+//! trait Repo<T>: Send + Sync {
+//!     fn get(&self) -> T;
+//! }
+//!
+//! #[component]
+//! #[interface(dyn Repo<T>)]
+//! struct InMemRepo<T> {
+//!     value: T,
+//! }
+//!
+//! impl<T: Clone + Send + Sync> Repo<T> for InMemRepo<T> {
+//!     fn get(&self) -> T {
+//!         self.value.clone()
+//!     }
+//! }
+//!
+//! #[component]
+//! struct Service {
+//!     names: Arc<dyn Repo<String>>,
+//!     ages: Arc<dyn Repo<u32>>,
+//! }
+//!
+//! let cat = Catalog::builder()
+//!     .add::<InMemRepo<String>>()
+//!     .add::<InMemRepo<u32>>()
+//!     .add::<Service>()
+//!     .add_value("foo".to_owned())
+//!     .add_value(42u32)
+//!     .build();
+//!
+//! let svc = cat.get_one::<Service>().unwrap();
+//! assert_eq!(svc.names.get(), "foo");
+//! assert_eq!(svc.ages.get(), 42);
+//! ```
 
 mod builder;
 pub mod cache;
